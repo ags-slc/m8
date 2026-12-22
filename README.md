@@ -321,8 +321,8 @@ leave its children to whatever creates them: pg_partman, an application job, a
 script. On every run m8 reads the live children of each declared partitioned
 table and describes them in the desired state exactly as they are -- bound,
 extra `NOT NULL`s, constraints (their own `CHECK`s included) and indexes under
-their live names, replica identity, row-level-security flags -- so the diff has
-nothing to do for them. A child's grants are left alone: the schema diff does
+their live names, replica identity, row-level-security flags and policies -- so
+the diff has nothing to do for them. A child's grants are left alone: the schema diff does
 not manage privileges on partitions, since PostgreSQL does not carry a parent's
 `GRANT` to them and whatever creates the children owns theirs (pg_partman's
 `inherit_privileges`, for one). That also keeps role names out of the desired
@@ -348,8 +348,10 @@ Refused, with the table named, rather than planned:
 
 - a table that is partitioned in the database but declared without
   `PARTITION BY` -- as declared, the diff would drop and recreate it;
-- an undeclared child with a row-level-security policy of its own, or one that
-  is itself partitioned -- pg-schema-diff cannot diff either on a partition.
+- an undeclared child that is itself partitioned -- pg-schema-diff cannot diff a
+  partitioned partition;
+- an undeclared child with a row-level-security policy for a role that a separate
+  shadow instance lacks. Create the role there (`CREATE ROLE ... NOLOGIN`).
 
 Children that are declared in the files are managed like any other table.
 

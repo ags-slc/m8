@@ -455,6 +455,9 @@ func (d *Differ) Diff(ctx context.Context, liveDB *sql.DB, targetSchema string, 
 	if err != nil {
 		return nil, err
 	}
+	if err := d.missingPolicyRole(ctx, targetSchema, adoption); err != nil {
+		return nil, err
+	}
 	diffDDL := desiredDDL
 	if adoption.ddl != "" {
 		diffDDL = append(append([]string{}, desiredDDL...), adoption.ddl)
@@ -481,7 +484,7 @@ func (d *Differ) Diff(ctx context.Context, liveDB *sql.DB, targetSchema string, 
 		// ONLY that phase degrades — see isValidationFailure. "The generated
 		// DDL does not execute" and "the plan does not converge" still abort.
 		if !isValidationFailure(err) {
-			return nil, fmt.Errorf("failed to generate schema diff: %w", err)
+			return nil, fmt.Errorf("failed to generate schema diff: %w", adoption.explain(err))
 		}
 		validationSkipped = err.Error()
 

@@ -48,14 +48,17 @@ import (
 // nothing, the plan would make it: drop a child-only index, reset REPLICA
 // IDENTITY FULL on a partition logical replication reads from. A child's own
 // CHECK constraints -- pg_partman's constraint_cols adds them to older
-// children -- are carried like its other constraints. Its grants are not:
+// children -- are carried like its other constraints, and so are its own
+// policies, which are part of what the child is. Its grants are not:
 // pg-schema-diff leaves privileges on partitions to whatever creates them, so
 // they need no declaring, and a desired schema that named their roles could
 // not be built on a shadow instance that lacks them.
 //
 // What the rebuild cannot carry is refused rather than left to fail inside the
-// diff: a child with a policy of its own, and a child that is itself
-// partitioned. pg-schema-diff implements neither on a partition.
+// diff: a child that is itself partitioned, which pg-schema-diff does not
+// implement, and a child with a policy for a role the shadow instance lacks
+// (see missingPolicyRole). A policy cannot be left out the way a grant is: the
+// diff would read that as dropping it.
 func adoptPartitions(ctx context.Context, liveDB *sql.DB, targetSchema string, desiredDDL []string) (adopted, error) {
 	declared := declaredTables(desiredDDL)
 	q := partitionQueries{ctx: ctx, db: liveDB, schema: targetSchema}
@@ -97,8 +100,31 @@ func adoptPartitions(ctx context.Context, liveDB *sql.DB, targetSchema string, d
 		return adopted{}, nil
 	}
 
-	policies, err := q.pairs(`SELECT k.relname, pol.polname FROM kids k
-		JOIN pg_policy pol ON pol.polrelid = k.oid ORDER BY 1, 2`)
+	policies, err := q.pairs(`SELECT k.relname, format('CREATE POLICY %I ON %I.%I AS %s FOR %s TO %s%s%s',
+		pol.polname, $1::text, k.relname,
+		CASE WHEN pol.polpermissive THEN 'PERMISSIVE' ELSE 'RESTRICTIVE' END,
+		CASE pol.polcmd WHEN 'r' THEN 'SELECT' WHEN 'a' THEN 'INSERT' WHEN 'w' THEN 'UPDATE' WHEN 'd' THEN 'DELETE' ELSE 'ALL' END,
+		(SELECT string_agg(CASE WHEN r = 0 THEN 'PUBLIC' ELSE quote_ident(pg_get_userbyid(r)) END, ', ') FROM unnest(pol.polroles) r),
+		' USING (' || pg_get_expr(pol.polqual, pol.polrelid) || ')',
+		' WITH CHECK (' || pg_get_expr(pol.polwithcheck, pol.polrelid) || ')')
+		FROM kids k JOIN pg_policy pol ON pol.polrelid = k.oid ORDER BY 1, pol.polname`)
+	if err != nil {
+		return adopted{}, err
+	}
+	policyRoles, err := q.pairs(`SELECT DISTINCT k.relname, r.rolname FROM kids k
+		JOIN pg_policy pol ON pol.polrelid = k.oid
+		JOIN pg_roles r ON r.oid = ANY (pol.polroles) ORDER BY 1, 2`)
+	if err != nil {
+		return adopted{}, err
+	}
+	// Functions and tables of other schemas, which the desired state of this
+	// one does not create.
+	policyRefs, err := q.pairs(`SELECT DISTINCT k.relname, format('policy %I uses %s', pol.polname, o.identity)
+		FROM kids k JOIN pg_policy pol ON pol.polrelid = k.oid
+		JOIN pg_depend d ON d.classid = 'pg_policy'::regclass AND d.objid = pol.oid
+		 AND d.refclassid IN ('pg_proc'::regclass, 'pg_class'::regclass)
+		CROSS JOIN LATERAL pg_identify_object(d.refclassid, d.refobjid, 0) o
+		WHERE coalesce(o.schema, '') NOT IN ($1, 'pg_catalog', '') ORDER BY 1, 2`)
 	if err != nil {
 		return adopted{}, err
 	}
@@ -128,12 +154,13 @@ func adoptPartitions(ctx context.Context, liveDB *sql.DB, targetSchema string, d
 	out := adopted{children: map[string]bool{}}
 	var ddl []string
 	for _, k := range undeclared {
-		if p := policies[k.name]; len(p) > 0 {
-			return adopted{}, fmt.Errorf("%s.%s, a partition of %s.%s, has a policy of its own (%s); "+
-				"pg-schema-diff cannot diff policies on a partition, so the partition cannot be adopted",
-				targetSchema, k.name, targetSchema, k.parent, p[0])
-		}
 		out.children[k.name] = true
+		for _, role := range policyRoles[k.name] {
+			out.policyRoles = append(out.policyRoles, childPolicyRole{child: k.name, role: role})
+		}
+		for _, ref := range policyRefs[k.name] {
+			out.outsideRefs = append(out.outsideRefs, fmt.Sprintf("partition %s.%s: %s", targetSchema, k.name, ref))
+		}
 		qChild, qParent := pgident.Qualify(targetSchema, k.name), pgident.Qualify(targetSchema, k.parent)
 
 		ddl = append(ddl, fmt.Sprintf("CREATE TABLE %s (LIKE %s INCLUDING GENERATED INCLUDING CONSTRAINTS);", qChild, qParent))
@@ -162,6 +189,9 @@ func adoptPartitions(ctx context.Context, liveDB *sql.DB, targetSchema string, d
 		if k.forceRLS {
 			ddl = append(ddl, fmt.Sprintf("ALTER TABLE %s FORCE ROW LEVEL SECURITY;", qChild))
 		}
+		for _, pol := range policies[k.name] {
+			ddl = append(ddl, pol+";")
+		}
 	}
 
 	// One string: pg-schema-diff replays the desired state one element at a
@@ -172,10 +202,53 @@ func adoptPartitions(ctx context.Context, liveDB *sql.DB, targetSchema string, d
 }
 
 // adopted is what adoptPartitions adds to the desired state: the DDL, and the
-// names of the children it describes.
+// names of the children it describes. policyRoles and outsideRefs are what the
+// children's policies need that the DDL does not create: roles, and objects of
+// other schemas.
 type adopted struct {
-	ddl      string
-	children map[string]bool
+	ddl         string
+	children    map[string]bool
+	policyRoles []childPolicyRole
+	outsideRefs []string
+}
+
+type childPolicyRole struct{ child, role string }
+
+// missingPolicyRole refuses an adopted child whose policy names a role the
+// shadow instance does not have, where CREATE POLICY would fail. Without a
+// separate shadow the temp databases share the target's server, and its roles.
+func (d *Differ) missingPolicyRole(ctx context.Context, targetSchema string, a adopted) error {
+	if len(a.policyRoles) == 0 || d.shadowConnStr == d.connStr {
+		return nil
+	}
+	db, conn, err := d.rootConn(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = conn.Close(); _ = db.Close() }()
+	for _, p := range a.policyRoles {
+		var exists bool
+		if err := conn.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = $1)`, p.role).Scan(&exists); err != nil {
+			return fmt.Errorf("looking up role %q on the shadow instance: %w", p.role, err)
+		}
+		if !exists {
+			return fmt.Errorf("partition %s.%s has a policy for role %q, which the shadow instance does not have, "+
+				"so the partition cannot be adopted; create the role there (CREATE ROLE %s NOLOGIN) and run it again",
+				targetSchema, p.child, p.role, pgident.Quote(p.role))
+		}
+	}
+	return nil
+}
+
+// explain adds to a failed diff the objects of other schemas that the adopted
+// children's policies use, if the failure was in building the desired state:
+// that error names a missing object, but not the policy m8 copied that needs it.
+func (a adopted) explain(err error) error {
+	if len(a.outsideRefs) == 0 || !strings.Contains(err.Error(), "getting new schema: ") {
+		return err
+	}
+	return fmt.Errorf("%w (policies on live partitions use objects outside this schema, which the desired state "+
+		"does not create: %s)", err, strings.Join(a.outsideRefs, "; "))
 }
 
 type child struct {

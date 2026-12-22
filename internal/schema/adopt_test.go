@@ -140,16 +140,89 @@ ALTER TABLE public.event_log_p202610 ADD CONSTRAINT org_not_empty CHECK (org <> 
 
 // Postgres deparses an IN list on a varchar column differently once it is
 // re-created from its own deparsed form, which is how adoption re-creates it.
-// The child's CHECK must still read as unchanged.
+// The child's CHECK and policy must still read as unchanged.
 func TestAdoptedInListsPlanClean(t *testing.T) {
 	varchar := func(ddl string) string { return strings.ReplaceAll(ddl, "org text", "org varchar(50)") }
 	res := adoptDiff(t, varchar(partitionedFixture)+`
-ALTER TABLE public.event_log_p202610 ADD CONSTRAINT known_org CHECK (org IN ('a', 'b'));`, varchar(declaredParent))
+ALTER TABLE public.event_log_p202610 ADD CONSTRAINT known_org CHECK (org IN ('a', 'b'));
+CREATE POLICY known_org ON public.event_log_p202610 USING (org IN ('a', 'b'));`, varchar(declaredParent))
 	if res.HasChanges {
 		t.Fatalf("expected no changes, got:\n%s", joinDDL(res))
 	}
 	if res.ValidationSkipped {
 		t.Fatalf("plan was not validated: %s", res.ValidationSkippedReason)
+	}
+}
+
+// A child's own policies are adopted with every attribute. Strict filters
+// nothing, so one that was lost or altered on the way would show.
+func TestAdoptedPartitionsKeepTheirPolicies(t *testing.T) {
+	db, connStr := depDB(t)
+	mustExec(t, db, partitionedFixture+`
+CREATE ROLE "adopt Reader";
+CREATE ROLE adopt_writer;
+ALTER TABLE public.event_log_p202610 ENABLE ROW LEVEL SECURITY;
+CREATE POLICY "Org only" ON public.event_log_p202610 USING (org = current_user);
+CREATE POLICY sel ON public.event_log_p202610 AS RESTRICTIVE FOR SELECT TO "adopt Reader", adopt_writer USING (org <> '%s');
+CREATE POLICY ins ON public.event_log_p202610 FOR INSERT TO adopt_writer WITH CHECK (org <> '');
+CREATE POLICY upd ON public.event_log_p202610 FOR UPDATE USING (org <> 'a') WITH CHECK (org <> 'b');
+CREATE POLICY del ON public.event_log_p202610 FOR DELETE USING (false);`)
+	d := newDepDiffer(t, connStr)
+	res, err := d.Diff(context.Background(), db, "public", []string{declaredParent}, true)
+	if err != nil {
+		t.Fatalf("diff: %v", err)
+	}
+	if res.HasChanges {
+		t.Fatalf("expected no changes, got:\n%s", joinDDL(res))
+	}
+	if res.ValidationSkipped {
+		t.Fatalf("plan was not validated: %s", res.ValidationSkippedReason)
+	}
+}
+
+// Roles are per server, so a separate shadow can lack one that a child's
+// policy names. That is refused by name, and creating the role resolves it.
+func TestAdoptedPolicyForARoleTheShadowLacksIsRefused(t *testing.T) {
+	ctx := context.Background()
+	db, connStr := depDB(t)
+	shadowURL := pgtest.Server(t)
+	mustExec(t, db, partitionedFixture+`
+CREATE ROLE adopt_shadowless;
+CREATE POLICY org_only ON public.event_log_p202610 TO adopt_shadowless USING (true);`)
+	d, err := NewDiffer(ctx, connStr, shadowURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = d.Close() })
+	_, err = d.Diff(ctx, db, "public", []string{declaredParent}, false)
+	if err == nil || !strings.Contains(err.Error(), "event_log_p202610") || !strings.Contains(err.Error(), `role "adopt_shadowless"`) {
+		t.Fatalf("expected a refusal naming the partition and role, got %v", err)
+	}
+
+	shadow, err := sql.Open("pgx", shadowURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = shadow.Close() })
+	mustExec(t, shadow, `CREATE ROLE adopt_shadowless NOLOGIN`)
+	res, err := d.Diff(ctx, db, "public", []string{declaredParent}, false)
+	if err != nil {
+		t.Fatalf("diff once the shadow has the role: %v", err)
+	}
+	if res.HasChanges || res.ValidationSkipped {
+		t.Fatalf("expected a clean, validated plan, got skipped=%v:\n%s", res.ValidationSkipped, joinDDL(res))
+	}
+}
+
+// The desired state holds one schema, so a policy that calls into another
+// cannot be rebuilt. The error has to say which policy needs what.
+func TestAdoptedPolicyUsingAnotherSchemaIsExplained(t *testing.T) {
+	err := diffErr(t, partitionedFixture+`
+CREATE SCHEMA app;
+CREATE FUNCTION app.current_org() RETURNS text LANGUAGE sql STABLE AS 'SELECT ''x''::text';
+CREATE POLICY org_only ON public.event_log_p202610 USING (org = app.current_org());`, declaredParent)
+	if err == nil || !strings.Contains(err.Error(), "public.event_log_p202610: policy org_only uses app.current_org()") {
+		t.Fatalf("expected the policy and function named, got %v", err)
 	}
 }
 
@@ -312,14 +385,7 @@ func TestEmptyPartitionedTableDeclaredPlainIsRefused(t *testing.T) {
 // What adoption cannot rebuild is refused by name, not left to fail inside
 // the diff with "not implemented".
 func TestUnadoptablePartitionsAreRefusedByName(t *testing.T) {
-	err := diffErr(t, partitionedFixture+`
-ALTER TABLE public.event_log_p202610 ENABLE ROW LEVEL SECURITY;
-CREATE POLICY org_only ON public.event_log_p202610 USING (org = current_user);`, declaredParent)
-	if err == nil || !strings.Contains(err.Error(), "event_log_p202610") || !strings.Contains(err.Error(), "policy of its own (org_only)") {
-		t.Errorf("expected the policy on event_log_p202610 named, got %v", err)
-	}
-
-	err = diffErr(t, `
+	err := diffErr(t, `
 CREATE TABLE public.event_log (id text NOT NULL, created_at timestamptz NOT NULL, org text NOT NULL) PARTITION BY RANGE (created_at);
 CREATE TABLE public.event_log_2026 PARTITION OF public.event_log FOR VALUES FROM ('2026-01-01') TO ('2027-01-01') PARTITION BY LIST (org);
 CREATE TABLE public.event_log_2026_a PARTITION OF public.event_log_2026 FOR VALUES IN ('a');`,
