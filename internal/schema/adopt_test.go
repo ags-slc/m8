@@ -154,6 +154,22 @@ CREATE POLICY known_org ON public.event_log_p202610 USING (org IN ('a', 'b'));`,
 	}
 }
 
+// The same, for a policy that also queries another table of the schema.
+func TestAdoptedInListPolicyQueryingAnotherTablePlansClean(t *testing.T) {
+	varchar := func(ddl string) string { return strings.ReplaceAll(ddl, "org text", "org varchar(50)") }
+	const orgs = `
+CREATE TABLE public.orgs (org varchar(50) NOT NULL);`
+	res := adoptDiff(t, varchar(partitionedFixture)+orgs+`
+CREATE POLICY known_org ON public.event_log_p202610
+  USING (org IN ('a', 'b') AND org IN (SELECT o.org FROM public.orgs o));`, varchar(declaredParent)+orgs)
+	if res.HasChanges {
+		t.Fatalf("expected no changes, got:\n%s", joinDDL(res))
+	}
+	if res.ValidationSkipped {
+		t.Fatalf("plan was not validated: %s", res.ValidationSkippedReason)
+	}
+}
+
 // A child's own policies are adopted with every attribute. Strict filters
 // nothing, so one that was lost or altered on the way would show.
 func TestAdoptedPartitionsKeepTheirPolicies(t *testing.T) {

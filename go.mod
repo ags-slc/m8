@@ -3,7 +3,7 @@ module github.com/ags-slc/m8
 go 1.26.1
 
 require (
-	github.com/ags-slc/pg-schema-diff v0.0.0-20261222174336-f32b56ed7c15
+	github.com/ags-slc/pg-schema-diff v0.0.0-20261222211635-dce178b3330b
 	github.com/jackc/pgx/v5 v5.9.1
 	github.com/joho/godotenv v1.5.1
 	github.com/spf13/cobra v1.10.2
@@ -83,4 +83,4 @@ require (
 	golang.org/x/text v0.34.0 // indirect
 )
 
-replace github.com/ags-slc/pg-schema-diff => github.com/deusin/pg-schema-diff v0.0.0-20261222174336-f32b56ed7c15
+replace github.com/ags-slc/pg-schema-diff => github.com/deusin/pg-schema-diff v0.0.0-20261222211635-dce178b3330b
