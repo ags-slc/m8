@@ -138,6 +138,21 @@ ALTER TABLE public.event_log_p202610 ADD CONSTRAINT org_not_empty CHECK (org <> 
 	}
 }
 
+// Postgres deparses an IN list on a varchar column differently once it is
+// re-created from its own deparsed form, which is how adoption re-creates it.
+// The child's CHECK must still read as unchanged.
+func TestAdoptedInListsPlanClean(t *testing.T) {
+	varchar := func(ddl string) string { return strings.ReplaceAll(ddl, "org text", "org varchar(50)") }
+	res := adoptDiff(t, varchar(partitionedFixture)+`
+ALTER TABLE public.event_log_p202610 ADD CONSTRAINT known_org CHECK (org IN ('a', 'b'));`, varchar(declaredParent))
+	if res.HasChanges {
+		t.Fatalf("expected no changes, got:\n%s", joinDDL(res))
+	}
+	if res.ValidationSkipped {
+		t.Fatalf("plan was not validated: %s", res.ValidationSkippedReason)
+	}
+}
+
 // ATTACH PARTITION refuses a child missing one of its parent's CHECK
 // constraints, so the rebuilt child carries them -- alongside one of its own.
 func TestParentCheckConstraintsAreCarried(t *testing.T) {
