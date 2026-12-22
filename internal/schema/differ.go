@@ -439,6 +439,11 @@ func (d *Differ) Diff(ctx context.Context, liveDB *sql.DB, targetSchema string, 
 	opts := []diff.PlanOpt{
 		diff.WithTempDbFactory(d.tempFactory),
 		diff.WithIncludeSchemas(targetSchema),
+		// Partition grants belong to whatever creates the children (see
+		// adoptPartitions), so the adopted children declare none. Without this
+		// option pg-schema-diff refuses a plan whose partitions' grants differ
+		// from the desired schema's; with it, existing children keep theirs.
+		diff.WithIgnorePartitionPrivileges(),
 	}
 
 	// The diff sees the live, undeclared partitions of every declared

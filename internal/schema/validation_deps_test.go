@@ -304,6 +304,45 @@ GRANT SELECT, DELETE ON dep.invoice TO alice;`); err != nil {
 	}
 }
 
+// A dependency schema's partitions can carry grants (pg_partman's
+// inherit_privileges puts them there). pg-schema-diff refuses to create a
+// partition with grants, so without ignoring partition privileges the harvest
+// fails on any such schema instead of dropping the grants like the others.
+func TestHarvestCarriesPartitionsWithGrants(t *testing.T) {
+	ctx := context.Background()
+	db, connStr := depDB(t)
+	if _, err := db.ExecContext(ctx, `
+CREATE ROLE harvest_partition_reader;
+CREATE SCHEMA dep;
+CREATE TABLE dep.events (id bigint, at date) PARTITION BY RANGE (at);
+CREATE TABLE dep.events_2026 PARTITION OF dep.events FOR VALUES FROM ('2026-01-01') TO ('2027-01-01');
+GRANT SELECT ON dep.events TO harvest_partition_reader;
+GRANT SELECT ON dep.events_2026 TO harvest_partition_reader;`); err != nil {
+		t.Fatalf("fixture: %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = db.ExecContext(context.Background(), `DROP SCHEMA dep CASCADE; DROP ROLE harvest_partition_reader`)
+	})
+	d := newDepDiffer(t, connStr)
+
+	stmts, err := d.harvestSchemaDDL(ctx, db, []string{"dep"})
+	if err != nil {
+		t.Fatalf("harvest: %v", err)
+	}
+	var partitions int
+	for _, s := range stmts {
+		if isGrantOrRevoke(s) {
+			t.Errorf("harvest still carries a privilege statement: %s", firstLineOf(s))
+		}
+		if strings.Contains(s, `ATTACH PARTITION "dep"."events_2026"`) {
+			partitions++
+		}
+	}
+	if partitions != 1 {
+		t.Errorf("partitions created = %d, want 1:\n%s", partitions, strings.Join(stmts, "\n"))
+	}
+}
+
 // #18, cause 2: the cap counted relations while the cost is statements. This
 // schema is two relations -- far under maxSeededRelations -- and the guard has
 // to be able to see past that to what the harvest actually emits.
