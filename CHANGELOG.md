@@ -5,7 +5,85 @@ versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-22
+
+> ### Check your files if you ever dumped a partitioned table
+>
+> **`m8 dump` in `v0.4.0` and earlier left out `PARTITION BY`.** A partitioned
+> table was written as a plain one, so the first `plan` against the database it
+> came from was a `DROP TABLE` and `CREATE TABLE`, flagged `DELETES_DATA`.
+> Upgrade and dump those tables again, or add `PARTITION BY` to their files by
+> hand. m8 now refuses a table that is partitioned in the database but declared
+> without it, rather than plan to recreate it.
+
+### Added
+
+- **Partitioned tables whose children are created elsewhere.** Declare the
+  parent -- columns, indexes, `PARTITION BY` -- and leave its children to
+  pg_partman, an application job or a script. Before, the first undeclared child
+  failed the whole plan with `deleting partitions without dropping parent table:
+  not implemented`.
+
+  On every run m8 reads each declared table's live children and treats them as
+  declared exactly as they are: bounds, extra `NOT NULL`s, constraints, indexes,
+  replica identity, row-level-security flags and policies. They are never
+  written to a file. A change to the parent is still planned against all of
+  them, so a new index is built with `CREATE INDEX CONCURRENTLY` on each child
+  and then attached.
+
+  **Privileges on partitions are not managed**, declared or not. PostgreSQL does
+  not carry a parent's `GRANT` to its partitions, so whatever creates them owns
+  theirs. Grants on the partitioned table itself are managed as before.
+
+  m8 refuses, naming the table, an undeclared child that is itself partitioned,
+  and one with a policy for a role that a separate shadow instance lacks. See
+  [Partitioned Tables](README.md#partitioned-tables).
+
+- **`-- m8:partman` declares a table's pg_partman configuration.** The directive
+  sits in the table's `schema/` file:
+
+  ```sql
+  -- m8:partman audit_log control=created_at partition_interval='1 month' premake=4 retention=none
+  ```
+
+  A new phase registers the table with `create_parent`, or updates its
+  `part_config` row to match. A key left out is not managed. Changing one that
+  lays out partition boundaries, such as `control` or `partition_interval`, is
+  refused before anything is applied. Pending pg_partman changes make `plan`
+  exit 2, `m8 dump` writes the directive for a table pg_partman manages, and
+  `m8 status` reports each table's last maintenance run and flags one that has
+  never run. Requires pg_partman 5.0 or later. See
+  [pg_partman](README.md#pg_partman) for every key.
+
+  Apply order is now **ops → schema → pg_partman → logic → permissions →
+  reference → data**.
+
+  **Upgrade every runner before the first `-- m8:partman` directive merges.** To
+  `v0.4.0` and earlier the directive is an ordinary comment: they create the
+  table, never register it with pg_partman, and report nothing pending.
+
+  Something must still call `partman.run_maintenance()`; m8 does not schedule
+  it.
+
+### Changed
+
+- **m8 now builds on a fork of pg-schema-diff**,
+  [`ags-slc/pg-schema-diff`](https://github.com/ags-slc/pg-schema-diff), for the
+  partition support above. It also moves from v1.0.5 to v1.0.9 of the upstream
+  project, which fixes the escaping of enum labels, policy roles and function
+  names in generated SQL, and the validation of materialized views.
+
 ### Fixed
+
+- **`m8 dump` keeps `PARTITION BY`**, and declares a partitioned table's indexes
+  on the whole table rather than `ON ONLY` the parent. Children are not dumped.
+
+- **An `IN` list on a `varchar` column in a `CHECK` or policy no longer fails
+  plan validation.** PostgreSQL stores such an expression differently once it is
+  re-created, which validation read as a change, even in a plan that did not
+  touch it. A partial index with such a list in its predicate is still affected,
+  and a policy that also queries a view can be planned again after it is
+  applied. Comparing as text avoids both: `status::text IN ('a', 'b')`.
 
 - **`m8 version` said `dev` for every binary not built by GoReleaser.** The
   version, commit and build date were only ever set by the release build's
@@ -439,7 +517,8 @@ Initial release. The m8 CLI scaffold: `plan`, `apply`, `dump`, `baseline`,
 `sync`, `status`, `new`, and `version`. Superseded by `0.2.0` — see the upgrade
 note above before running it against anything you care about.
 
-[Unreleased]: https://github.com/ags-slc/m8/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/ags-slc/m8/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/ags-slc/m8/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/ags-slc/m8/compare/v0.3.3...v0.4.0
 [0.3.3]: https://github.com/ags-slc/m8/compare/v0.3.2...v0.3.3
 [0.3.2]: https://github.com/ags-slc/m8/compare/v0.3.1...v0.3.2
