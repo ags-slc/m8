@@ -222,9 +222,6 @@ func Apply(ctx context.Context, tx pgx.Tx, diffs []*Diff) error {
 // with a declared row. It never moves a sequence backwards.
 func advanceSequences(ctx context.Context, tx pgx.Tx, diffs []*Diff) error {
 	for _, d := range diffs {
-		if len(d.Inserts) == 0 {
-			continue
-		}
 		for _, c := range d.Columns {
 			seq := d.sequences[c]
 			if seq == "" {
